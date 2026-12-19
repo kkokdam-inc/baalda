@@ -55,22 +55,39 @@ export function tokenize(text: string): string[] {
   return out;
 }
 
+/** The query's whole words — NFC, lowercased, distinct — before any splitting
+ *  into two-character pieces. A text that contains a whole word ranks above
+ *  one that only contains its pieces scattered (「공급사」 vs 「공급 … 급사」). */
+export function queryWords(text: string): string[] {
+  const words = text.normalize("NFC").toLowerCase().match(/[\p{L}\p{N}_]+/gu) ?? [];
+  return Array.from(new Set(words));
+}
+
 /**
  * How one note (or file) ranks for a query.
  *
- * `matched` — how many of the query's distinct tokens appear in the text
- * (substring match, computed in SQL) — decides first: a note that contains more
- * of what was asked for always ranks above one that contains fewer, however
- * the cosines compare. `SIM_WEIGHT * sim` (cosine 0..1, weight < 1) can never
- * close a one-token gap, so it only orders notes with the same `matched`, and
- * ranks everything when no token matches anywhere. The old `sim + 0.1 * share`
- * let cosine noise between long notes (≈0.3–0.5 for any query) bury the notes
- * that actually contain the words.
+ * Three keys, compared in order (all computed against the same query, so every
+ * candidate shares `tokenCount`):
+ *
+ *   1. `whole` — how many of the query's whole words (`queryWords`) appear in
+ *      the text as one unbroken string. 「공급사」 must outrank a text that has
+ *      「공급」 and 「급사」 only far apart, which the pieces alone cannot tell.
+ *   2. `matched` — how many of the query's distinct tokens (`tokenize`: whole
+ *      Latin words, two-character Hangul/Han/kana pieces) appear. Lets 「쿠팡」
+ *      find 「쿠팡에서」 and orders texts that hold no whole word.
+ *   3. `SIM_WEIGHT * sim` — cosine 0..1, weight < 1: only orders texts tied on
+ *      both counts, and ranks everything when nothing matches anywhere.
+ *
+ * `matched <= tokenCount`, so `whole * (tokenCount + 1)` can never be closed by
+ * a larger `matched` plus the cosine term: the order is strictly lexicographic.
+ * The old `sim + 0.1 * share` let cosine noise between long notes (≈0.3–0.5 for
+ * any query) bury the notes that actually contain the words.
  */
 export const SIM_WEIGHT = 0.5;
 
-export function rankScore(sim: number, matched: number): number {
-  return matched + SIM_WEIGHT * Math.min(Math.max(sim, 0), 1);
+export function rankScore(sim: number, matched: number, whole = 0, tokenCount = matched): number {
+  const step = Math.max(tokenCount, matched) + 1;
+  return whole * step + matched + SIM_WEIGHT * Math.min(Math.max(sim, 0), 1);
 }
 
 /** 32-bit FNV-1a hash of a string (unsigned). */
