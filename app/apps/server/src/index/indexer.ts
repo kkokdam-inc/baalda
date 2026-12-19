@@ -258,6 +258,47 @@ export async function backfillIndex(db: Queryable = defaultPool): Promise<number
   return count;
 }
 
+/** Rows re-embedded per round trip; `blob_text.content` can be up to 1 MiB. */
+const BLOB_BACKFILL_BATCH = 20;
+
+/**
+ * Give every stored attachment text that has no vector one, computed exactly as
+ * the upload route does (`embed(content)`). A migration that changes `tokenize`
+ * clears `blob_text.vector` (060, 061) because SQL cannot run the embedder;
+ * without this pass those files would score 0 on cosine until someone uploaded
+ * their text again. Best-effort and async like {@link backfillIndex}. The
+ * `vector IS NULL` guard on the write means a fresh upload that landed between
+ * the read and the write keeps its own vector.
+ */
+export async function backfillBlobVectors(db: Queryable = defaultPool): Promise<number> {
+  let after = "";
+  let count = 0;
+  for (;;) {
+    const { rows } = await db.query<{ blob_id: string; content: string }>(
+      `SELECT blob_id, content FROM blob_text
+        WHERE vector IS NULL AND blob_id > $1
+        ORDER BY blob_id
+        LIMIT $2`,
+      [after, BLOB_BACKFILL_BATCH],
+    );
+    if (rows.length === 0) break;
+    for (const r of rows) {
+      try {
+        const res = await db.query(
+          "UPDATE blob_text SET vector = $2::jsonb WHERE blob_id = $1 AND vector IS NULL",
+          [r.blob_id, JSON.stringify(embed(r.content))],
+        );
+        count += res.rowCount ?? 0;
+      } catch (err) {
+        console.error(`[indexer] blob vector backfill failed for ${r.blob_id}:`, err);
+      }
+    }
+    after = rows[rows.length - 1].blob_id;
+    if (rows.length < BLOB_BACKFILL_BATCH) break;
+  }
+  return count;
+}
+
 /**
  * Drop the derived index rows for a set of docs.
  *
@@ -333,8 +374,8 @@ function extOf(relPath: string): string {
 /**
  * Rank the notes of one vault against a query, keeping peak memory bounded.
  *
- * Ranking: `rankScore(cosineSimilarity(embed(q), vector), matched, total)` —
- * the share of distinct query tokens the text contains first, cosine second
+ * Ranking: `rankScore(cosineSimilarity(embed(q), vector), matched)` — how many
+ * distinct query tokens the text contains first, cosine only between equals
  * (see `rankScore` in embedder.ts) — then sort by score descending and take the
  * top `k`. (The original inline versions in http/routes/graph.ts and
  * mcp/service.ts used `cosine + 0.1 * share`.)
@@ -422,7 +463,7 @@ export async function searchNoteIndex(opts: {
     if (rows.length === 0) break;
     for (const r of rows) {
       const sim = r.vector ? cosineSimilarity(qVec, r.vector) : 0;
-      scored.push({ docId: r.doc_id, score: rankScore(sim, r.matched, qTokens.length) });
+      scored.push({ docId: r.doc_id, score: rankScore(sim, r.matched) });
     }
     after = rows[rows.length - 1].doc_id;
     if (rows.length < SEARCH_BATCH) break;
@@ -551,7 +592,7 @@ async function searchBlobText(opts: {
       relPath,
       title: r.filename ?? (relPath ? (relPath.split("/").pop() ?? relPath) : r.blob_id),
       ext: extOf(relPath),
-      score: rankScore(sim, r.matched, opts.qTokens.length),
+      score: rankScore(sim, r.matched),
       kind: "file" as const,
     };
   });

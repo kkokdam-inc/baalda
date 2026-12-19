@@ -8,6 +8,6 @@
 --  - note_index: age every row so the boot-time backfillIndex() re-embeds each
 --    live note from its stored state (stale = ni.updated_at < notes.updated_at).
 --  - blob_text: drop the stale vector; keyword matching still ranks the file and
---    the next text upload stores a fresh vector.
+--    the boot-time backfillBlobVectors() re-embeds each stored text.
 UPDATE note_index SET updated_at = to_timestamp(0);
 UPDATE blob_text SET vector = NULL WHERE vector IS NOT NULL;

@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import { pool } from "../src/db/pool.js";
-import { searchNoteIndex } from "../src/index/indexer.js";
+import { embed } from "../src/index/embedder.js";
+import { backfillBlobVectors, searchNoteIndex } from "../src/index/indexer.js";
 import { listReadableDocsInVault, vaultAccess } from "../src/permissions/vault-docs.js";
 import { resetDb } from "./helpers/db.js";
 import {
@@ -142,5 +143,19 @@ describe("search over extracted file text", () => {
     await pool.query("UPDATE blobs SET status = 'pending' WHERE rel_path = 'Team/q3.xlsx'");
     const hits = await search(owner, vault, "quarterly forecast");
     expect(hits.map((h) => h.relPath)).not.toContain("Team/q3.xlsx");
+  });
+
+  it("re-embeds attachment texts whose vector a tokenizer migration cleared", async () => {
+    // What 060/061 do: SQL cannot run the embedder, so it drops the vectors.
+    await pool.query("UPDATE blob_text SET vector = NULL");
+    expect(await backfillBlobVectors()).toBe(2);
+    const { rows } = await pool.query<{ content: string; vector: number[] | null }>(
+      "SELECT content, vector FROM blob_text",
+    );
+    expect(rows).toHaveLength(2);
+    // Exactly what the upload route stores, so a re-embedded file ranks like a fresh one.
+    for (const r of rows) expect(r.vector).toEqual(embed(r.content));
+    // Nothing left to do on the next boot.
+    expect(await backfillBlobVectors()).toBe(0);
   });
 });

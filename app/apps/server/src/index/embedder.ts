@@ -45,7 +45,9 @@ export function tokenize(text: string): string[] {
     let last = 0;
     for (const m of word.matchAll(SPACELESS_RUN)) {
       if (m.index > last) out.push(word.slice(last, m.index));
-      out.push(...bigrams(m[0]));
+      // One push per piece: spreading a long spaceless run (a 150k-character
+      // attachment) into push(...) would exceed the engine's argument limit.
+      for (const piece of bigrams(m[0])) out.push(piece);
       last = m.index + m[0].length;
     }
     if (last < word.length) out.push(word.slice(last));
@@ -56,19 +58,19 @@ export function tokenize(text: string): string[] {
 /**
  * How one note (or file) ranks for a query.
  *
- * `coverage` — the share of the query's distinct tokens that appear in the text
- * (substring match, computed in SQL) — comes first: a note that contains every
- * word asked for beats one that contains half of them. The hashed bag-of-words
- * cosine `sim` (0..1) is weighted by {@link SIM_WEIGHT} so it orders notes of
- * equal or near-equal coverage, and still ranks everything when no token
- * matches anywhere. The old `sim + 0.1 * coverage` let cosine noise between long
- * notes (≈0.3–0.5 for any query) bury the notes that actually contain the words.
+ * `matched` — how many of the query's distinct tokens appear in the text
+ * (substring match, computed in SQL) — decides first: a note that contains more
+ * of what was asked for always ranks above one that contains fewer, however
+ * the cosines compare. `SIM_WEIGHT * sim` (cosine 0..1, weight < 1) can never
+ * close a one-token gap, so it only orders notes with the same `matched`, and
+ * ranks everything when no token matches anywhere. The old `sim + 0.1 * share`
+ * let cosine noise between long notes (≈0.3–0.5 for any query) bury the notes
+ * that actually contain the words.
  */
-export const SIM_WEIGHT = 0.3;
+export const SIM_WEIGHT = 0.5;
 
-export function rankScore(sim: number, matched: number, totalTokens: number): number {
-  const coverage = totalTokens > 0 ? matched / totalTokens : 0;
-  return coverage + SIM_WEIGHT * sim;
+export function rankScore(sim: number, matched: number): number {
+  return matched + SIM_WEIGHT * Math.min(Math.max(sim, 0), 1);
 }
 
 /** 32-bit FNV-1a hash of a string (unsigned). */
