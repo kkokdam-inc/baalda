@@ -18,7 +18,7 @@ import {
   setOrgChangedPublisher,
 } from "./sync/member-events.js";
 import { publishUserEvent, setUserEventPublisher } from "./sync/user-events.js";
-import { backfillIndex, setLiveDocLookup } from "./index/indexer.js";
+import { backfillBlobVectors, backfillIndex, setLiveDocLookup } from "./index/indexer.js";
 import { startBlobGc, stopBlobGc } from "./blobs/gc.js";
 import { startTrashPurge, stopTrashPurge } from "./trash/scheduler.js";
 import { setLapseNotifier, startLapseScheduler, stopLapseScheduler } from "./billing/lapse.js";
@@ -373,6 +373,10 @@ async function main() {
   backfillIndex()
     .then((n) => n > 0 && console.log(`Indexer: backfilled ${n} note(s).`))
     .catch((err) => console.error("Indexer backfill failed:", err));
+  // Attachment texts whose vector a tokenizer migration cleared (best-effort, async).
+  backfillBlobVectors()
+    .then((n) => n > 0 && console.log(`Indexer: re-embedded ${n} attachment text(s).`))
+    .catch((err) => console.error("Attachment vector backfill failed:", err));
 
   // Attachment lifecycle. Three sweeps on one `unref`ed timer, each serialized
   // across instances by its own advisory lock:

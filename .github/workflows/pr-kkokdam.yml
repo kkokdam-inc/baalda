@@ -1,0 +1,65 @@
+name: pr-kkokdam
+
+# The kkokdam-inc fork deploys the `kkokdam` branch to its self-hosted server,
+# and ci.yml only runs on pushes to `staging`, so pull requests into `kkokdam`
+# had no check at all. This runs the server half of ci.yml for them: migrations
+# against a throwaway Postgres, the server type check, and the server tests.
+on:
+  pull_request:
+    branches: [kkokdam]
+  workflow_dispatch:
+
+concurrency:
+  group: pr-kkokdam-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  server:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: app
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: context
+          POSTGRES_PASSWORD: context
+          POSTGRES_DB: context
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U context -d context"
+          --health-interval 3s
+          --health-timeout 3s
+          --health-retries 20
+
+    env:
+      DATABASE_URL: postgres://context:context@localhost:5432/context
+      JWT_SECRET: ci-only-insecure-secret-not-used-in-prod-32bytes
+      BETTER_AUTH_URL: http://localhost:3010
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: app/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: app/pnpm-lock.yaml
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Apply migrations
+        run: pnpm --filter server run migrate
+
+      - name: Type check
+        run: pnpm --filter server exec tsc -p tsconfig.json --noEmit
+
+      - name: Server tests
+        run: pnpm --filter server test

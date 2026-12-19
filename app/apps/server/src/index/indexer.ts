@@ -4,7 +4,7 @@ import type pg from "pg";
 import { pool as defaultPool } from "../db/pool.js";
 import { loadDocState } from "../yjs/persistence.js";
 import { purgeBlobRefs, replaceBlobRefs } from "../blobs/refs.js";
-import { cosineSimilarity, embed, tokenize } from "./embedder.js";
+import { cosineSimilarity, embed, queryWords, rankScore, tokenize } from "./embedder.js";
 
 /**
  * Note indexing engine (spec: links + vectors).
@@ -258,6 +258,47 @@ export async function backfillIndex(db: Queryable = defaultPool): Promise<number
   return count;
 }
 
+/** Rows re-embedded per round trip; `blob_text.content` can be up to 1 MiB. */
+const BLOB_BACKFILL_BATCH = 20;
+
+/**
+ * Give every stored attachment text that has no vector one, computed exactly as
+ * the upload route does (`embed(content)`). A migration that changes `tokenize`
+ * clears `blob_text.vector` (060, 061) because SQL cannot run the embedder;
+ * without this pass those files would score 0 on cosine until someone uploaded
+ * their text again. Best-effort and async like {@link backfillIndex}. The
+ * `vector IS NULL` guard on the write means a fresh upload that landed between
+ * the read and the write keeps its own vector.
+ */
+export async function backfillBlobVectors(db: Queryable = defaultPool): Promise<number> {
+  let after = "";
+  let count = 0;
+  for (;;) {
+    const { rows } = await db.query<{ blob_id: string; content: string }>(
+      `SELECT blob_id, content FROM blob_text
+        WHERE vector IS NULL AND blob_id > $1
+        ORDER BY blob_id
+        LIMIT $2`,
+      [after, BLOB_BACKFILL_BATCH],
+    );
+    if (rows.length === 0) break;
+    for (const r of rows) {
+      try {
+        const res = await db.query(
+          "UPDATE blob_text SET vector = $2::jsonb WHERE blob_id = $1 AND vector IS NULL",
+          [r.blob_id, JSON.stringify(embed(r.content))],
+        );
+        count += res.rowCount ?? 0;
+      } catch (err) {
+        console.error(`[indexer] blob vector backfill failed for ${r.blob_id}:`, err);
+      }
+    }
+    after = rows[rows.length - 1].blob_id;
+    if (rows.length < BLOB_BACKFILL_BATCH) break;
+  }
+  return count;
+}
+
 /**
  * Drop the derived index rows for a set of docs.
  *
@@ -313,6 +354,22 @@ export interface NoteSearchHit {
 const SEARCH_BATCH = 500;
 
 /**
+ * SQL for "this text as the query side sees it": NFC, then lowercase — the
+ * same order `tokenize`/`queryWords` apply in JS. Without the NFC step a note
+ * stored decomposed (NFD Hangul, as macOS file names and some editors produce)
+ * would count zero matches for a precomposed query. `IS NFC NORMALIZED` is a
+ * quick check, so already-NFC text (nearly all of it) skips the rewrite.
+ */
+function nfcLowerSql(expr: string): string {
+  return `lower(CASE WHEN (${expr}) IS NFC NORMALIZED THEN (${expr}) ELSE normalize(${expr}, NFC) END)`;
+}
+
+/** Count of `$arr` elements found in `txt` (substring). */
+function countFoundSql(arrParam: string, txtCol: string): string {
+  return `(SELECT count(*) FROM unnest(${arrParam}::text[]) AS t(tok) WHERE position(t.tok IN ${txtCol}) > 0)::int`;
+}
+
+/**
  * How many `blob_text` rows one query may score.
  *
  * Files are capped where notes are not, and the asymmetry is deliberate: a
@@ -333,17 +390,20 @@ function extOf(relPath: string): string {
 /**
  * Rank the notes of one vault against a query, keeping peak memory bounded.
  *
- * Ranking is unchanged from the original inline implementations in
- * http/routes/graph.ts and mcp/service.ts: `cosineSimilarity(embed(q), vector)`
- * plus a keyword boost of `0.1 * (matched distinct query tokens / total)`, then
- * sort by score descending and take the top `k`.
+ * Ranking: `rankScore(cosine, matched, whole, tokenCount)` — how many of the
+ * query's whole words the text contains first, then how many of its distinct
+ * tokens, cosine only between equals (see `rankScore` in embedder.ts) — then
+ * sort by score descending and take the top `k`. (The original inline
+ * versions in http/routes/graph.ts and mcp/service.ts used
+ * `cosine + 0.1 * share`.)
  *
  * What changed is HOW: those versions selected `ni.content` AND `ni.vector` for
  * every row in the vault with no LIMIT, so one search materialized every note
  * body and every embedding on the heap before slicing to k <= 100. Here:
  *
- *   1. the keyword-match count is computed in SQL (`position(token IN
- *      lower(title || ' ' || content))`), so bodies stay in the database;
+ *   1. both match counts are computed in SQL (`position(token IN text)` over
+ *      the NFC-lowercased `title || ' ' || content`), so bodies stay in the
+ *      database;
  *   2. rows are walked in keyset-paginated batches ordered by doc_id, and only
  *      a `{docId, score}` pair is retained per note;
  *   3. titles and rel_paths are fetched afterwards for the <= k winners only.
@@ -352,11 +412,13 @@ function extOf(relPath: string): string {
  * notes the caller may not read are never scored (they'd be a content oracle).
  * The same rule governs the FILE pass — see `searchBlobText`.
  *
- * Note on `lower()`: query tokens are ASCII by construction (`tokenize` yields
- * `[a-z0-9_]+`), and Postgres `lower()` matches JS `toLowerCase()` on ASCII, so
- * substring matching is equivalent for every realistic input. Exotic Unicode
- * that case-folds INTO ASCII (e.g. U+212A KELVIN SIGN) is the only place the two
- * could disagree, and only in the small keyword-boost term.
+ * Note on case and Unicode form: the query side is NFC-normalized and
+ * lowercased in JS (`tokenize`, `queryWords`), and the text side the same way
+ * in SQL (`nfcLowerSql`). They agree on ASCII and on caseless scripts (Hangul,
+ * Han, kana), so substring matching is equivalent for every realistic input,
+ * including notes stored decomposed. Exotic Unicode whose case folding differs
+ * between JS and Postgres `lower()` is the only place they could disagree, and
+ * then only in the counts for that one token.
  */
 export async function searchNoteIndex(opts: {
   vaultId: string;
@@ -392,6 +454,7 @@ export async function searchNoteIndex(opts: {
 
   const qVec = embed(opts.query);
   const qTokens = Array.from(new Set(tokenize(opts.query)));
+  const qWords = queryWords(opts.query);
 
   // Phase 1: score every candidate, retaining only id + score per note.
   const scored: Array<{ docId: string; score: number }> = [];
@@ -401,27 +464,33 @@ export async function searchNoteIndex(opts: {
       doc_id: string;
       vector: number[] | null;
       matched: number;
+      whole: number;
     }>(
-      `SELECT ni.doc_id,
-              ni.vector,
-              (
-                SELECT count(*) FROM unnest($4::text[]) AS t(tok)
-                 WHERE position(t.tok IN lower(coalesce(ni.title, '') || ' ' || ni.content)) > 0
-              )::int AS matched
-         FROM note_index ni
-         JOIN notes n ON n.id = ni.doc_id AND n.deleted_at IS NULL
-        WHERE ni.vault_id = $1
-          AND ni.doc_id = ANY($2::text[])
-          AND ni.doc_id > $3
-        ORDER BY ni.doc_id
-        LIMIT $5`,
-      [opts.vaultId, docIds, after, qTokens, SEARCH_BATCH],
+      // The inner LIMIT keeps the subquery from being flattened, so the
+      // normalized text is built once per row and read by both counts.
+      `SELECT s.doc_id,
+              s.vector,
+              ${countFoundSql("$4", "s.txt")} AS matched,
+              ${countFoundSql("$6", "s.txt")} AS whole
+         FROM (
+           SELECT ni.doc_id,
+                  ni.vector,
+                  ${nfcLowerSql("coalesce(ni.title, '') || ' ' || ni.content")} AS txt
+             FROM note_index ni
+             JOIN notes n ON n.id = ni.doc_id AND n.deleted_at IS NULL
+            WHERE ni.vault_id = $1
+              AND ni.doc_id = ANY($2::text[])
+              AND ni.doc_id > $3
+            ORDER BY ni.doc_id
+            LIMIT $5
+         ) s
+        ORDER BY s.doc_id`,
+      [opts.vaultId, docIds, after, qTokens, SEARCH_BATCH, qWords],
     );
     if (rows.length === 0) break;
     for (const r of rows) {
       const sim = r.vector ? cosineSimilarity(qVec, r.vector) : 0;
-      const boost = qTokens.length > 0 ? 0.1 * (r.matched / qTokens.length) : 0;
-      scored.push({ docId: r.doc_id, score: sim + boost });
+      scored.push({ docId: r.doc_id, score: rankScore(sim, r.matched, r.whole, qTokens.length) });
     }
     after = rows[rows.length - 1].doc_id;
     if (rows.length < SEARCH_BATCH) break;
@@ -433,6 +502,7 @@ export async function searchNoteIndex(opts: {
         vaultId: opts.vaultId,
         qVec,
         qTokens,
+        qWords,
         k: opts.k,
         readableDocIds: docIds,
         vaultWideReader: opts.vaultWideReader === true,
@@ -486,8 +556,8 @@ export async function searchNoteIndex(opts: {
  * The FILE half of {@link searchNoteIndex}: rank `blob_text` the same way.
  *
  * Same embedder, same keyword boost, same "bodies stay in Postgres" shape as
- * the note pass — `position(token IN lower(content))` is computed in SQL and
- * only a blob id, a vector and a small integer come back.
+ * the note pass — `position(token IN text)` over the NFC-lowercased text is
+ * computed in SQL and only a blob id, a vector and two small integers come back.
  *
  * VISIBILITY IS THE POINT, so it is in the WHERE clause and not a filter after
  * the fact. Two kinds of file, matching the two branches of
@@ -508,6 +578,7 @@ async function searchBlobText(opts: {
   vaultId: string;
   qVec: number[];
   qTokens: string[];
+  qWords: string[];
   k: number;
   readableDocIds: string[];
   vaultWideReader: boolean;
@@ -519,31 +590,45 @@ async function searchBlobText(opts: {
     filename: string | null;
     vector: number[] | null;
     matched: number;
+    whole: number;
   }>(
-    `SELECT bt.blob_id,
-            b.doc_id,
-            b.rel_path,
-            b.filename,
-            bt.vector,
-            (
-              SELECT count(*) FROM unnest($3::text[]) AS t(tok)
-               WHERE position(t.tok IN lower(coalesce(b.rel_path, '') || ' ' || bt.content)) > 0
-            )::int AS matched
-       FROM blob_text bt
-       JOIN blobs b ON b.id = bt.blob_id AND b.status = 'ready'
-      WHERE bt.vault_id = $1
-        AND (
-          (b.doc_id IS NOT NULL AND b.doc_id = ANY($2::text[]))
-          OR (b.doc_id IS NULL AND $4::boolean)
-        )
-      ORDER BY bt.blob_id
-      LIMIT $5`,
-    [opts.vaultId, opts.readableDocIds, opts.qTokens, opts.vaultWideReader, FILE_SEARCH_CAP],
+    `SELECT s.blob_id,
+            s.doc_id,
+            s.rel_path,
+            s.filename,
+            s.vector,
+            ${countFoundSql("$3", "s.txt")} AS matched,
+            ${countFoundSql("$6", "s.txt")} AS whole
+       FROM (
+         SELECT bt.blob_id,
+                b.doc_id,
+                b.rel_path,
+                b.filename,
+                bt.vector,
+                ${nfcLowerSql("coalesce(b.rel_path, '') || ' ' || bt.content")} AS txt
+           FROM blob_text bt
+           JOIN blobs b ON b.id = bt.blob_id AND b.status = 'ready'
+          WHERE bt.vault_id = $1
+            AND (
+              (b.doc_id IS NOT NULL AND b.doc_id = ANY($2::text[]))
+              OR (b.doc_id IS NULL AND $4::boolean)
+            )
+          ORDER BY bt.blob_id
+          LIMIT $5
+       ) s
+      ORDER BY s.blob_id`,
+    [
+      opts.vaultId,
+      opts.readableDocIds,
+      opts.qTokens,
+      opts.vaultWideReader,
+      FILE_SEARCH_CAP,
+      opts.qWords,
+    ],
   );
 
   const scored = rows.map((r) => {
     const sim = r.vector ? cosineSimilarity(opts.qVec, r.vector) : 0;
-    const boost = opts.qTokens.length > 0 ? 0.1 * (r.matched / opts.qTokens.length) : 0;
     const relPath = r.rel_path ?? "";
     return {
       docId: r.doc_id,
@@ -551,7 +636,7 @@ async function searchBlobText(opts: {
       relPath,
       title: r.filename ?? (relPath ? (relPath.split("/").pop() ?? relPath) : r.blob_id),
       ext: extOf(relPath),
-      score: sim + boost,
+      score: rankScore(sim, r.matched, r.whole, opts.qTokens.length),
       kind: "file" as const,
     };
   });
