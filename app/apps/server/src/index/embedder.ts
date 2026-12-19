@@ -18,12 +18,57 @@ export interface Embedder {
   embed(text: string): number[];
 }
 
-/** Split into lowercase word tokens (letter/digit/underscore runs, any script —
- *  Hangul, CJK, accented Latin; ASCII-only runs made every Korean query score 0). */
+/** Scripts written without spaces between words, or (Korean) with particles and
+ *  endings glued onto the word: 「쿠팡에서」, 「쿠팡을」 and 「쿠팡」 are one word to a
+ *  reader but three different whole-word tokens. */
+const SPACELESS_RUN = /[\p{Script=Hangul}\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]+/gu;
+
+/** Overlapping two-character pieces of a run; a one-character run stays whole. */
+function bigrams(run: string): string[] {
+  const chars = Array.from(run);
+  if (chars.length < 2) return chars;
+  const out: string[] = [];
+  for (let i = 0; i < chars.length - 1; i++) out.push(chars[i] + chars[i + 1]);
+  return out;
+}
+
+/** Split into lowercase tokens: letter/digit/underscore runs in any script.
+ *  Runs of Hangul/Han/kana become overlapping two-character pieces, so a query
+ *  word matches the same word with a particle attached (「쿠팡」 ⊂ 「쿠팡에서」 —
+ *  both yield 「쿠팡」) and Japanese/Chinese text without spaces still splits.
+ *  Other runs (Latin, digits, `_`) stay whole words. */
 export function tokenize(text: string): string[] {
   // NFC first: the same Hangul word typed precomposed or decomposed is one token.
-  const matches = text.normalize("NFC").toLowerCase().match(/[\p{L}\p{N}_]+/gu);
-  return matches ?? [];
+  const words = text.normalize("NFC").toLowerCase().match(/[\p{L}\p{N}_]+/gu) ?? [];
+  const out: string[] = [];
+  for (const word of words) {
+    let last = 0;
+    for (const m of word.matchAll(SPACELESS_RUN)) {
+      if (m.index > last) out.push(word.slice(last, m.index));
+      out.push(...bigrams(m[0]));
+      last = m.index + m[0].length;
+    }
+    if (last < word.length) out.push(word.slice(last));
+  }
+  return out;
+}
+
+/**
+ * How one note (or file) ranks for a query.
+ *
+ * `coverage` — the share of the query's distinct tokens that appear in the text
+ * (substring match, computed in SQL) — comes first: a note that contains every
+ * word asked for beats one that contains half of them. The hashed bag-of-words
+ * cosine `sim` (0..1) is weighted by {@link SIM_WEIGHT} so it orders notes of
+ * equal or near-equal coverage, and still ranks everything when no token
+ * matches anywhere. The old `sim + 0.1 * coverage` let cosine noise between long
+ * notes (≈0.3–0.5 for any query) bury the notes that actually contain the words.
+ */
+export const SIM_WEIGHT = 0.3;
+
+export function rankScore(sim: number, matched: number, totalTokens: number): number {
+  const coverage = totalTokens > 0 ? matched / totalTokens : 0;
+  return coverage + SIM_WEIGHT * sim;
 }
 
 /** 32-bit FNV-1a hash of a string (unsigned). */

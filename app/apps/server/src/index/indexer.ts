@@ -4,7 +4,7 @@ import type pg from "pg";
 import { pool as defaultPool } from "../db/pool.js";
 import { loadDocState } from "../yjs/persistence.js";
 import { purgeBlobRefs, replaceBlobRefs } from "../blobs/refs.js";
-import { cosineSimilarity, embed, tokenize } from "./embedder.js";
+import { cosineSimilarity, embed, rankScore, tokenize } from "./embedder.js";
 
 /**
  * Note indexing engine (spec: links + vectors).
@@ -333,10 +333,11 @@ function extOf(relPath: string): string {
 /**
  * Rank the notes of one vault against a query, keeping peak memory bounded.
  *
- * Ranking is unchanged from the original inline implementations in
- * http/routes/graph.ts and mcp/service.ts: `cosineSimilarity(embed(q), vector)`
- * plus a keyword boost of `0.1 * (matched distinct query tokens / total)`, then
- * sort by score descending and take the top `k`.
+ * Ranking: `rankScore(cosineSimilarity(embed(q), vector), matched, total)` —
+ * the share of distinct query tokens the text contains first, cosine second
+ * (see `rankScore` in embedder.ts) — then sort by score descending and take the
+ * top `k`. (The original inline versions in http/routes/graph.ts and
+ * mcp/service.ts used `cosine + 0.1 * share`.)
  *
  * What changed is HOW: those versions selected `ni.content` AND `ni.vector` for
  * every row in the vault with no LIMIT, so one search materialized every note
@@ -352,11 +353,12 @@ function extOf(relPath: string): string {
  * notes the caller may not read are never scored (they'd be a content oracle).
  * The same rule governs the FILE pass — see `searchBlobText`.
  *
- * Note on `lower()`: query tokens are ASCII by construction (`tokenize` yields
- * `[a-z0-9_]+`), and Postgres `lower()` matches JS `toLowerCase()` on ASCII, so
+ * Note on `lower()`: query tokens are lowercased in JS (`tokenize`) and the text
+ * with Postgres `lower()`. They agree on ASCII and on caseless scripts (Hangul,
+ * Han, kana — the two-character pieces `tokenize` makes of those runs), so
  * substring matching is equivalent for every realistic input. Exotic Unicode
- * that case-folds INTO ASCII (e.g. U+212A KELVIN SIGN) is the only place the two
- * could disagree, and only in the small keyword-boost term.
+ * whose case folding differs between the two is the only place they could
+ * disagree, and then only in the coverage term for that one token.
  */
 export async function searchNoteIndex(opts: {
   vaultId: string;
@@ -420,8 +422,7 @@ export async function searchNoteIndex(opts: {
     if (rows.length === 0) break;
     for (const r of rows) {
       const sim = r.vector ? cosineSimilarity(qVec, r.vector) : 0;
-      const boost = qTokens.length > 0 ? 0.1 * (r.matched / qTokens.length) : 0;
-      scored.push({ docId: r.doc_id, score: sim + boost });
+      scored.push({ docId: r.doc_id, score: rankScore(sim, r.matched, qTokens.length) });
     }
     after = rows[rows.length - 1].doc_id;
     if (rows.length < SEARCH_BATCH) break;
@@ -543,7 +544,6 @@ async function searchBlobText(opts: {
 
   const scored = rows.map((r) => {
     const sim = r.vector ? cosineSimilarity(opts.qVec, r.vector) : 0;
-    const boost = opts.qTokens.length > 0 ? 0.1 * (r.matched / opts.qTokens.length) : 0;
     const relPath = r.rel_path ?? "";
     return {
       docId: r.doc_id,
@@ -551,7 +551,7 @@ async function searchBlobText(opts: {
       relPath,
       title: r.filename ?? (relPath ? (relPath.split("/").pop() ?? relPath) : r.blob_id),
       ext: extOf(relPath),
-      score: sim + boost,
+      score: rankScore(sim, r.matched, opts.qTokens.length),
       kind: "file" as const,
     };
   });
